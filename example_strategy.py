@@ -52,3 +52,54 @@ class FundingRegimeExample(Strategy):
 
     def position_size_to_qty(self, size_usd):
         return size_usd / self.price
+
+
+class MacroEventRegimeExample(Strategy):
+    """Stand down risk into a live macro event the market prices as a shock.
+
+    The paid feed answers a question no chart can: "what odds is real money putting on
+    the next Fed decision RIGHT NOW?" Hyperliquid's HIP-4 outcome markets price it live.
+    We read the market's leading outcome and refuse new risk when a hike is the favored
+    call — the kind of regime the candles only reflect *after* the print.
+
+    One paid call per ttl_seconds (default 1h here). event-odds is $0.03 → ~$0.72/day.
+    """
+
+    def before(self):
+        if 'fed_feed' not in self.vars:
+            self.vars['fed_feed'] = X402Feed(
+                url="https://cryptopulse.theaslangroupllc.com/api/event-odds?q=fed",
+                # outcomes come sorted by implied probability, so .0 is the market's
+                # current favorite (name + probability) for the FOMC decision.
+                columns={"lead_outcome": "questions.0.outcomes.0.name",
+                         "lead_prob": "questions.0.outcomes.0.implied_probability"},
+                max_price_usdc="0.05",
+                max_session_usdc="5.00",
+                ttl_seconds=3600,
+            )
+        self.vars['fed'] = self.vars['fed_feed'].get()
+
+    def _risk_off(self) -> bool:
+        f = self.vars.get('fed')
+        if f is None:
+            return True  # can't see the regime → don't add risk blind
+        # Market's favored FOMC outcome is a hike, and it's more than a coin-flip.
+        return str(f.get("lead_outcome", "")).lower() == "increase" and float(f.get("lead_prob") or 0) > 0.5
+
+    def should_long(self) -> bool:
+        if self._risk_off():
+            return False
+        return self.price > ta.ema(self.candles, 50)
+
+    def should_short(self) -> bool:
+        return False
+
+    def go_long(self):
+        qty = self.position_size_to_qty(self.balance * 0.1)
+        self.buy = qty, self.price
+
+    def should_cancel_entry(self) -> bool:
+        return True
+
+    def position_size_to_qty(self, size_usd):
+        return size_usd / self.price
